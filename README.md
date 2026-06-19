@@ -128,11 +128,16 @@ On each import:
 - **Edits/unsends** — a changed `text` is appended to `versions` and `edits` incremented; unsends
   recorded via `retracted_at`.
 
+**Multi-kind:** one capture grabs ~15 single-file DBs (messages, contacts, calls, notes, calendar,
+reminders, Safari history/tabs, cookies, photos-metadata, voice-memo index, keyboard dictionary,
+accounts, alarms). `parsers.py` turns each into records; the archive stores one `archive/<kind>.yaml`
+per kind with the same deletion tracking. Parsers verified so far: **messages** (contacts/calls
+written, pending validation on a real device DB). Kinds with no parser yet stay under `captured/`.
+
 ```bash
-python3 archive.py import <sms.db>              # merge (pull.sh does this)
-python3 archive.py export <number> --out FILE   # thread incl. deleted (flagged ⟨DELETED (noticed …)⟩)
-python3 archive.py list                         # conversation index w/ per-chat deleted counts
-python3 archive.py stats                        # totals + pull history
+python3 archive.py merge <kind> <db>             # parse a captured DB → archive/<kind>.yaml
+python3 archive.py thread <number> --out FILE    # messages thread incl. deleted (flagged ⟨DELETED …⟩)
+python3 archive.py list [kind]                   # record / deleted / pull counts
 ```
 
 **Honest limit:** we only catch the deletion of a message captured at least once — one created and
@@ -153,14 +158,13 @@ deleted entirely between two pulls is never seen. Pull regularly. (iOS keeps del
 
 ## File layout
 
-The whole project is three files:
-
 | File | Purpose |
 |------|---------|
-| `imsg.py` | **Entry point + capture** — zero-dependency stdlib (usbmux + lockdown/TLS + mobilebackup2), our free-space fix, keeps only `sms.db`; then drives the archive/export |
-| `archive.py` | Durable `archive.yaml` with deletion/edit tracking (uses PyYAML); also a standalone CLI |
+| `imsg.py` | **Entry point + capture** — zero-dependency stdlib (usbmux + lockdown/TLS + mobilebackup2), our free-space fix, grabs the registry of single-file DBs; then drives parse + archive |
+| `parsers.py` | Per-kind parsers: a captured DB → record list (id_key, text_key). `PARSERS` registry |
+| `archive.py` | Generic deletion-tracking engine → `archive/<kind>.yaml` (uses PyYAML); also a standalone CLI |
 | `README.md` | This file |
-| `sms.db.captured`, `archive.yaml` | Outputs (gitignored) |
+| `captured/`, `archive/` | Outputs (gitignored) |
 
 `sms.db` fileID inside a backup: `3d0d7e5fb2ce288813306e4d4636395e047a3d28`
 (`HomeDomain/Library/SMS/sms.db`). During a backup it stages under `<UDID>/Snapshot/<xx>/<fileID>`.

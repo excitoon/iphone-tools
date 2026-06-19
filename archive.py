@@ -1,174 +1,120 @@
 #!/usr/bin/env python3
-"""Append-only iMessage/SMS archive with deletion + edit tracking — plain JSON, zero deps.
+"""Generic, per-kind, deletion-tracking archive — plain YAML, one dep (PyYAML).
 
-`sms.db` is mutable: deleting/unsending a message removes it from the next capture. This keeps a
-durable, human-readable `archive.json` keyed on each message's stable GUID, so nothing is ever lost
-and deletions are detected + dated. (Our own format — NOT a reuse of Apple's sms.db.)
+Each capture-kind lives in archive/<kind>.yaml as {records: {id: rec}, pulls: [...]}, keyed on a
+stable per-record id. Nothing is ever lost: on each merge, anything previously seen but now absent
+from a fresh parse is flagged deleted + dated (the "deletion sweep"). Parsing lives in parsers.py.
 
-archive.json:
-  { "messages": { "<guid>": {handle, chat_id, is_from_me, service, date, date_read, retracted_at,
-                             text, versions[], first_seen, last_seen, deleted, deleted_at, edits} },
-    "pulls":    [ {pulled_at, in_db, added, deleted_now, edited, resurrected} ] }
-
-Commands:
-  archive.py import <sms.db> [--now ISO]   merge a capture's sms.db into the archive
-  archive.py export <handle-substr> [--out FILE] [--no-deleted]   write a thread (incl. deleted)
-  archive.py list      conversation index        archive.py stats   summary
-
-Archive path: $IMSG_ARCHIVE or archive.json next to this script.
+CLI:
+  archive.py merge <kind> <db>         parse a captured DB + merge into archive/<kind>.yaml
+  archive.py thread <handle> [--out F]  export a messages thread (incl. deleted), Markdown
+  archive.py list [kind]                record/deleted/pull counts
 """
 import argparse
 import datetime as dt
 import os
-import sqlite3
-import sys
 
 import yaml
 
-ARCHIVE = os.environ.get("IMSG_ARCHIVE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "archive.yaml"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+ARCHIVE_DIR = os.environ.get("IMSG_ARCHIVE_DIR", os.path.join(HERE, "archive"))
+META = ("first_seen", "last_seen", "deleted", "deleted_at", "versions", "edits")
 
 
-def _str_representer(dumper, data):
-    # render multiline message text as readable block scalars (|), not quoted-with-\n
-    style = "|" if "\n" in data else None
-    return dumper.represent_scalar("tag:yaml.org,2002:str", data, style=style)
+def _str_rep(d, data):  # multiline strings as readable block scalars
+    return d.represent_scalar("tag:yaml.org,2002:str", data, style="|" if "\n" in data else None)
 
 
-yaml.add_representer(str, _str_representer, Dumper=yaml.SafeDumper)
-APPLE_EPOCH = dt.datetime(2001, 1, 1, tzinfo=dt.timezone.utc)
+yaml.add_representer(str, _str_rep, Dumper=yaml.SafeDumper)
 
 
-def now_iso(override=None):
-    return override or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def now_iso(o=None):
+    return o or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def apple_to_iso(val):
-    if not val:
-        return ""
-    secs = val / 1_000_000_000 if val > 1_000_000_000_000 else val
-    try:
-        return (APPLE_EPOCH + dt.timedelta(seconds=secs)).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    except Exception:
-        return str(val)
+def _path(kind):
+    return os.path.join(ARCHIVE_DIR, f"{kind}.yaml")
 
 
-def decode_attributed_body(blob):
-    if not blob or b"NSString" not in blob:
-        return None
-    try:
-        s = blob.split(b"NSString", 1)[1][5:]
-        if not s:
-            return None
-        if s[0] == 0x81:
-            length = int.from_bytes(s[1:3], "little"); start = 3
-        elif s[0] == 0x80:
-            length = s[1]; start = 2
-        else:
-            length = s[0]; start = 1
-        return s[start:start + length].decode("utf-8", errors="replace")
-    except Exception:
-        return None
+def load(kind):
+    p = _path(kind)
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            return yaml.safe_load(f) or {"records": {}, "pulls": []}
+    return {"records": {}, "pulls": []}
 
 
-def load():
-    if os.path.exists(ARCHIVE):
-        with open(ARCHIVE, encoding="utf-8") as f:
-            return yaml.safe_load(f) or {"messages": {}, "pulls": []}
-    return {"messages": {}, "pulls": []}
-
-
-def save(arc):
-    tmp = ARCHIVE + ".tmp"
+def save(kind, arc):
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    tmp = _path(kind) + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         yaml.safe_dump(arc, f, allow_unicode=True, sort_keys=True, default_flow_style=False)
-    os.replace(tmp, ARCHIVE)
+    os.replace(tmp, _path(kind))
 
 
-def read_sms_db(path):
-    src = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    src.row_factory = sqlite3.Row
-    cols = {r[1] for r in src.execute("PRAGMA table_info(message)")}
-    has = lambda c: c if c in cols else "NULL"
-    rows = src.execute(f"""
-        SELECT m.guid AS guid, m.is_from_me AS is_from_me, m.text AS text,
-               m.attributedBody AS ab, m.service AS service, m.date AS date,
-               m.date_read AS date_read, {has('date_retracted')} AS date_retracted,
-               h.id AS handle, c.chat_identifier AS chat_id
-        FROM message m
-        LEFT JOIN handle h ON m.handle_id = h.ROWID
-        LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-        LEFT JOIN chat c ON c.ROWID = cmj.chat_id
-        WHERE m.guid IS NOT NULL
-    """).fetchall()
-    src.close()
-    out = []
-    for r in rows:
-        out.append({
-            "guid": r["guid"], "handle": r["handle"], "chat_id": r["chat_id"],
-            "is_from_me": r["is_from_me"], "service": r["service"],
-            "date": apple_to_iso(r["date"]), "date_apple": r["date"],
-            "date_read": apple_to_iso(r["date_read"]),
-            "retracted_at": apple_to_iso(r["date_retracted"]) if r["date_retracted"] else None,
-            "text": r["text"] or decode_attributed_body(r["ab"]) or "",
-        })
-    return out
-
-
-def do_import(smsdb, now=None):
+def merge(kind, records, id_key, text_key=None, now=None):
     now = now_iso(now)
-    msgs = read_sms_db(smsdb)
-    if not msgs:
-        print("sms.db had 0 messages — skipping (won't run deletion sweep on empty input).")
-        return 1
-    arc = load()
-    M = arc["messages"]
+    if not records:
+        print(f"[{kind}] 0 records parsed — skipping (won't sweep on empty input)")
+        return
+    arc = load(kind)
+    R = arc["records"]
     added = edited = resurrected = 0
     seen = set()
-    for m in msgs:
-        g = m["guid"]
-        seen.add(g)
-        cur = M.get(g)
+    for rec in records:
+        rid = str(rec.get(id_key))
+        if not rid or rid == "None":
+            continue
+        seen.add(rid)
+        cur = R.get(rid)
         if cur is None:
-            M[g] = {
-                "handle": m["handle"], "chat_id": m["chat_id"], "is_from_me": m["is_from_me"],
-                "service": m["service"], "date": m["date"], "date_apple": m["date_apple"],
-                "date_read": m["date_read"], "retracted_at": m["retracted_at"], "text": m["text"],
-                "versions": [m["text"]], "first_seen": now, "last_seen": now,
-                "deleted": False, "deleted_at": None, "edits": 0,
-            }
+            new = dict(rec)
+            new.update(first_seen=now, last_seen=now, deleted=False, deleted_at=None)
+            if text_key:
+                new["versions"] = [rec.get(text_key)]
+                new["edits"] = 0
+            R[rid] = new
             added += 1
         else:
             if cur.get("deleted"):
                 cur["deleted"] = False; cur["deleted_at"] = None; resurrected += 1
-            if m["text"] and m["text"] != cur.get("text"):
-                cur.setdefault("versions", []).append(m["text"])
-                cur["text"] = m["text"]; cur["edits"] = cur.get("edits", 0) + 1; edited += 1
+            if text_key and rec.get(text_key) and rec.get(text_key) != cur.get(text_key):
+                cur.setdefault("versions", []).append(rec[text_key])
+                cur["edits"] = cur.get("edits", 0) + 1
+                edited += 1
+            for k, v in rec.items():
+                if k not in META:
+                    cur[k] = v
             cur["last_seen"] = now
-            cur["date_read"] = m["date_read"]
-            if m["retracted_at"]:
-                cur["retracted_at"] = m["retracted_at"]
-
     deleted_now = 0
-    for g, rec in M.items():
-        if not rec.get("deleted") and g not in seen:
-            rec["deleted"] = True; rec["deleted_at"] = now; deleted_now += 1
-
-    arc["pulls"].append({"pulled_at": now, "in_db": len(msgs), "added": added,
+    for rid, rec in R.items():
+        if not rec.get("deleted") and rid not in seen:
+            rec["deleted"] = True
+            rec["deleted_at"] = now
+            deleted_now += 1
+    arc["pulls"].append({"pulled_at": now, "in_src": len(records), "added": added,
                          "deleted_now": deleted_now, "edited": edited, "resurrected": resurrected})
-    save(arc)
-    print(f"imported {len(msgs)} | +{added} new | {edited} edited | {deleted_now} newly-deleted | "
-          f"{resurrected} resurrected | archive holds {len(M)} messages")
-    return 0
+    save(kind, arc)
+    print(f"[{kind}] +{added} new · {edited} edited · {deleted_now} newly-deleted · {resurrected} back · {len(R)} total")
 
 
-def do_export(handle, out="-", no_deleted=False):
-    arc = load()
-    rows = [(g, r) for g, r in arc["messages"].items() if handle in (r.get("handle") or "")]
-    if no_deleted:
-        rows = [(g, r) for g, r in rows if not r.get("deleted")]
-    rows.sort(key=lambda gr: gr[1].get("date_apple") or 0)
+def merge_db(kind, db):
+    import parsers
+    fn = parsers.PARSERS.get(kind)
+    if not fn:
+        print(f"[{kind}] no parser yet — captured DB left under captured/ for later")
+        return
+    records, id_key, text_key = fn(db)
+    merge(kind, records, id_key, text_key)
+
+
+def export_thread(handle, out="-", kind="messages"):
+    arc = load(kind)
+    rows = [(i, r) for i, r in arc["records"].items()
+            if handle in (r.get("handle") or "") or handle in (r.get("chat_id") or "")]
+    rows.sort(key=lambda ir: ir[1].get("date_apple") or 0)
     lines = [f"# Thread with *{handle}*  ({len(rows)} messages, incl. deleted)\n"]
-    for _g, r in rows:
+    for _i, r in rows:
         who = "ME →" if r.get("is_from_me") else f"← {r.get('handle')}"
         tags = []
         if r.get("deleted"):
@@ -188,43 +134,33 @@ def do_export(handle, out="-", no_deleted=False):
         print(text)
 
 
-def do_list(_args=None):
-    arc = load()
-    by = {}
-    for r in arc["messages"].values():
-        h = r.get("handle") or "(unknown)"
-        d = by.setdefault(h, {"n": 0, "del": 0, "last": ""})
-        d["n"] += 1
-        d["del"] += 1 if r.get("deleted") else 0
-        d["last"] = max(d["last"], r.get("date") or "")
-    print("=== Conversations in archive ===")
-    for h, d in sorted(by.items(), key=lambda kv: kv[1]["last"], reverse=True):
-        print(f"  {h:<30} {d['n']:>6} msgs  ({d['del']} deleted)  last {d['last']}")
-
-
-def do_stats(_args=None):
-    arc = load()
-    M = arc["messages"]
-    dele = sum(1 for r in M.values() if r.get("deleted"))
-    print(f"archive: {ARCHIVE}")
-    print(f"messages: {len(M)} ({dele} flagged deleted)")
-    print(f"pulls: {len(arc['pulls'])}")
-    for p in arc["pulls"][-8:]:
-        print(f"  {p['pulled_at']}  in_db={p['in_db']} +{p['added']} del={p['deleted_now']} edit={p['edited']}")
+def do_list(kind=None):
+    if kind:
+        kinds = [kind]
+    elif os.path.isdir(ARCHIVE_DIR):
+        kinds = [f[:-5] for f in sorted(os.listdir(ARCHIVE_DIR)) if f.endswith(".yaml")]
+    else:
+        kinds = []
+    if not kinds:
+        print("(archive empty)")
+    for k in kinds:
+        arc = load(k)
+        R = arc["records"]
+        dele = sum(1 for r in R.values() if r.get("deleted"))
+        print(f"{k:16} {len(R):>6} records ({dele} deleted) · {len(arc['pulls'])} pulls")
 
 
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    pi = sub.add_parser("import"); pi.add_argument("smsdb"); pi.add_argument("--now")
-    pi.set_defaults(fn=lambda a: do_import(a.smsdb, a.now))
-    pe = sub.add_parser("export"); pe.add_argument("handle"); pe.add_argument("--out", default="-")
-    pe.add_argument("--no-deleted", action="store_true")
-    pe.set_defaults(fn=lambda a: do_export(a.handle, a.out, a.no_deleted))
-    sub.add_parser("list").set_defaults(fn=do_list)
-    sub.add_parser("stats").set_defaults(fn=do_stats)
-    args = ap.parse_args()
-    sys.exit(args.fn(args) or 0)
+    pm = sub.add_parser("merge"); pm.add_argument("kind"); pm.add_argument("db")
+    pm.set_defaults(fn=lambda a: merge_db(a.kind, a.db))
+    pt = sub.add_parser("thread"); pt.add_argument("handle"); pt.add_argument("--out", default="-")
+    pt.set_defaults(fn=lambda a: export_thread(a.handle, a.out))
+    pl = sub.add_parser("list"); pl.add_argument("kind", nargs="?")
+    pl.set_defaults(fn=lambda a: do_list(a.kind))
+    a = ap.parse_args()
+    a.fn(a)
 
 
 if __name__ == "__main__":

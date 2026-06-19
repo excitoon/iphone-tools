@@ -9,6 +9,8 @@ __pycache__/
 # Never commit extracted message data
 THREAD.md
 *.sms.txt
-archive.yaml
-archive.yaml.tmp
+archive/
 sms.db.captured*
+
+# captured iPhone DBs (private)
+captured/

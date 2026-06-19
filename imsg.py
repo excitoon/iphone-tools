@@ -11,6 +11,7 @@ Our iOS-26.5 fix lives in _handle_get_free_disk_space (report a fake 2 TB). We o
 Usage:  python3 imsg.py [--wifi] [number]   → writes sms.db -> sms.db.captured, archives + exports
 """
 import datetime
+import hashlib
 import os
 import plistlib
 import socket
@@ -23,9 +24,40 @@ import uuid
 
 USBMUXD_PIPE = "/var/run/usbmuxd"
 LOCKDOWN_PORT = 32498  # network-order of 62078 handled via htons below
-SMS_HASH = "3d0d7e5fb2ce288813306e4d4636395e047a3d28"
-SAVE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sms.db.captured")
 SUPPORTED_VERSIONS = [2.0, 2.1]
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CAPDIR = os.path.join(HERE, "captured")          # where captured DBs land
+QUIET_STOP = 90                                  # stop this many s after the last new capture
+
+
+def fileid(domain, rel):
+    return hashlib.sha1(f"{domain}-{rel}".encode()).hexdigest()
+
+
+# kind -> (domain, relativePath, output filename). One backup pass grabs all of these that exist;
+# each is a single file fetched by hash (unencrypted backups). Attachments / audio / iWork docs are
+# a *secondary* fetch (their paths are discovered by parsing one of these DBs) — added later.
+TARGETS = {
+    "messages":       ("HomeDomain", "Library/SMS/sms.db", "sms.db"),
+    "contacts":       ("HomeDomain", "Library/AddressBook/AddressBook.sqlitedb", "contacts.sqlitedb"),
+    "contact_photos": ("HomeDomain", "Library/AddressBook/AddressBookImages.sqlitedb", "contact_photos.sqlitedb"),
+    "calls":          ("HomeDomain", "Library/CallHistoryDB/CallHistory.storedata", "calls.storedata"),
+    "notes":          ("AppDomainGroup-group.com.apple.notes", "NoteStore.sqlite", "notes.sqlite"),
+    "calendar":       ("HomeDomain", "Library/Calendar/Calendar.sqlitedb", "calendar.sqlitedb"),
+    "reminders":      ("AppDomainGroup-group.com.apple.reminders", "Container_v1/Stores/Data-local.sqlite", "reminders.sqlite"),
+    "safari_history": ("HomeDomain", "Library/Safari/History.db", "safari_history.db"),
+    "safari_tabs":    ("HomeDomain", "Library/Safari/BrowserState.db", "safari_tabs.db"),
+    "cookies":        ("HomeDomain", "Library/Cookies/Cookies.binarycookies", "cookies.binarycookies"),
+    "photos_meta":    ("CameraRollDomain", "Media/PhotoData/Photos.sqlite", "photos.sqlite"),
+    "voicememos_db":  ("AppDomainGroup-group.com.apple.VoiceMemos", "Recordings/CloudRecordings.db", "voicememos.db"),
+    "keyboard_dict":  ("HomeDomain", "Library/Keyboard/dynamic-text.dat", "keyboard_dict.dat"),
+    "accounts":       ("HomeDomain", "Library/Accounts/Accounts3.sqlite", "accounts.sqlite"),
+    "alarms":         ("HomeDomain", "Library/Preferences/com.apple.mobiletimerd.plist", "alarms.plist"),
+}
+HASHES = {fileid(d, r): (kind, out) for kind, (d, r, out) in TARGETS.items()}
+SMS_HASH = fileid("HomeDomain", "Library/SMS/sms.db")
+SAVE = os.path.join(CAPDIR, "sms.db")            # messages DB (kept for the archive/export step)
 
 # DeviceLink file-transfer framing
 SIZE_FMT = ">I"
@@ -192,7 +224,8 @@ class BackupCapture:
         self.c = conn
         self.udid = udid
         self.root = backup_dir            # files arrive relative to here
-        self.captured = None
+        self.captured = {}                # kind -> captured path
+        self.last_cap = time.time()
 
     # -- DeviceLink + mobilebackup2 handshake --
     def version_exchange(self):
@@ -230,8 +263,12 @@ class BackupCapture:
                 self.c.send_plist(["DLMessageStatusResponse", 0, "__Empty__", {}])
                 continue
             handler(msg)
-            if self.captured:
-                return  # we have sms.db — stop early
+            # stop once we've gone quiet for a while after the last new target (all that exist
+            # are likely in). The first real run also tells us the domain ordering to tune this.
+            if self.captured and (time.time() - self.last_cap) > QUIET_STOP:
+                print(f"stopping: {len(self.captured)} targets captured, {QUIET_STOP}s with no new one",
+                      flush=True)
+                return
 
     def _status(self, errcode=0, status=None):
         self.c.send_plist(["DLMessageStatusResponse", errcode,
@@ -311,27 +348,32 @@ class BackupCapture:
         else:
             self._status(0)
 
-    # device sends backup file DATA to the host — keep ONLY sms.db, discard the rest
+    # device sends backup file DATA to the host — keep ONLY our registry targets, discard the rest
     def _h_DLMessageUploadFiles(self, msg):
+        import shutil
         while True:
             dev_name = self._recv_prefixed()
             if not dev_name:
                 break
             file_name = self._recv_prefixed().decode()
-            keep = file_name.endswith(SMS_HASH)
-            dest = None
-            if keep:
-                dest = os.path.join(self.root, file_name)
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                dest = open(dest, "wb")
-            self._consume_transfer(dest)
-            if dest:
-                dest.close()
-                if os.path.getsize(os.path.join(self.root, file_name)) > 1000:
-                    import shutil
-                    shutil.copy2(os.path.join(self.root, file_name), SAVE)
-                    self.captured = SAVE
-                    print(f"CAPTURED sms.db -> {SAVE} ({os.path.getsize(SAVE)} bytes)", flush=True)
+            hit = HASHES.get(os.path.basename(file_name))   # fileID -> (kind, out) or None
+            tmp = None
+            if hit:
+                p = os.path.join(self.root, file_name)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                tmp = open(p, "wb")
+            self._consume_transfer(tmp)
+            if hit and tmp:
+                tmp.close()
+                src = os.path.join(self.root, file_name)
+                kind, out = hit
+                if os.path.getsize(src) > 0 and kind not in self.captured:
+                    os.makedirs(CAPDIR, exist_ok=True)
+                    dst = os.path.join(CAPDIR, out)
+                    shutil.copy2(src, dst)
+                    self.captured[kind] = dst
+                    self.last_cap = time.time()
+                    print(f"CAPTURED {kind:14} -> captured/{out} ({os.path.getsize(dst)} bytes)", flush=True)
         self._status(0)
 
     def _recv_prefixed(self) -> bytes:
@@ -423,19 +465,22 @@ def main():
             pass
         shutil.rmtree(backup_dir, ignore_errors=True)
 
-    if not (cap.captured and os.path.exists(SAVE)):
-        print("FAILED: sms.db not captured")
+    if not cap.captured:
+        print("FAILED: nothing captured")
         return 2
-    print(f"captured: {SAVE} ({os.path.getsize(SAVE)} bytes)")
+    print(f"\ncaptured {len(cap.captured)} target(s) into captured/: {', '.join(sorted(cap.captured))}")
 
-    # merge into the durable archive + export the requested thread (all Python, no shell)
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    # parse + merge each captured kind into the durable archive (parsers.PARSERS decides which are
+    # supported; unsupported kinds stay under captured/ until a parser is added).
+    sys.path.insert(0, HERE)
     import archive
-    archive.do_import(SAVE)
-    if number:
-        archive.do_export(number, os.path.expanduser("~/life/natalya-secret/THREAD.md"))
-    else:
-        archive.do_list()
+    for kind in sorted(cap.captured):
+        archive.merge_db(kind, cap.captured[kind])
+    if "messages" in cap.captured:
+        if number:
+            archive.export_thread(number, os.path.expanduser("~/life/natalya-secret/THREAD.md"))
+        else:
+            archive.do_list()
     return 0
 
 
